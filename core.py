@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import threading
 import time
@@ -74,6 +75,11 @@ TABLES = {
 class SyncOptions:
     dry_run: bool = False
     full_resync: bool = False
+    # Opt-in: move the watermark forward even when some images/rows failed. The
+    # failed records will NOT be retried automatically (only on their next edit
+    # in Airtable, or with a full resync).
+    advance_watermark_on_failure: bool = False
+    run_id: str = ""
 
 
 def get_db_connection():
@@ -171,6 +177,173 @@ class Watermarks:
             finally:
                 cur.close()
         state_store.set_last_loaded_at(self.db_key, table_name, value.isoformat())
+
+
+# --------------------------------------------------------------------------
+# Synced-records log: what each run inserted/updated, as a CSV and a DB table
+# --------------------------------------------------------------------------
+
+REPORTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync_reports")
+SYNC_LOG_TABLE = "etl_synced_records"
+SYNC_LOG_COLUMNS = ["run_id", "synced_at", "source_table", "rds_table", "action", "status", "error",
+                    "rds_id", "airtable_record_id", "amadeus_code", "hotel_name", "room_name"]
+
+
+class SyncLog:
+    """Records every hotel/room a run wrote or failed to write. status: ok | partial
+    (written, but some images failed) | failed (not written). Always writes
+    sync_reports/<run>_<table>.csv (+ <run>_<table>_failed.csv for partial/failed);
+    real runs also insert into etl_synced_records (created if permitted)."""
+
+    def __init__(self, conn, run_id, dry_run=False):
+        self.conn = conn
+        self.run_id = run_id
+        self.dry_run = dry_run
+        self.use_db = False if dry_run else self._prepare()
+
+    def _prepare(self):
+        cur = self.conn.cursor()
+        try:
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS public.{SYNC_LOG_TABLE} (
+                    id BIGSERIAL PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    source_table TEXT NOT NULL,
+                    rds_table TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    error TEXT,
+                    rds_id TEXT,
+                    airtable_record_id TEXT,
+                    amadeus_code TEXT,
+                    hotel_name TEXT,
+                    room_name TEXT
+                )
+                """
+            )
+            # Tables created before status/error existed get the new columns.
+            cur.execute(f"ALTER TABLE public.{SYNC_LOG_TABLE} ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ok'")
+            cur.execute(f"ALTER TABLE public.{SYNC_LOG_TABLE} ADD COLUMN IF NOT EXISTS error TEXT")
+            cur.execute(f"CREATE INDEX IF NOT EXISTS {SYNC_LOG_TABLE}_run_idx ON public.{SYNC_LOG_TABLE} (run_id)")
+            self.conn.commit()
+            return True
+        except Exception as e:
+            self.conn.rollback()
+            # The table may already exist even if we can't run DDL on it.
+            try:
+                cur.execute("SELECT to_regclass(%s)", (f"public.{SYNC_LOG_TABLE}",))
+                if cur.fetchone()[0]:
+                    return True
+            except Exception:
+                self.conn.rollback()
+            logger.warning("Cannot use %s in the DB (%s); synced records go to CSV only.", SYNC_LOG_TABLE, e)
+            return False
+        finally:
+            cur.close()
+
+    def record(self, source_table, rds_table, rows):
+        """rows: dicts with action, status, error, rds_id, airtable_record_id, amadeus_code,
+        hotel_name, room_name."""
+        if not rows:
+            return
+        synced_at = pd.Timestamp.now(tz="UTC").to_pydatetime()
+        full = [{"run_id": self.run_id, "synced_at": synced_at, "source_table": source_table,
+                 "rds_table": rds_table, **r} for r in rows]
+
+        os.makedirs(REPORTS_DIR, exist_ok=True)
+        prefix = "DRYRUN_" if self.dry_run else ""
+        frame = pd.DataFrame(full, columns=SYNC_LOG_COLUMNS)
+        path = os.path.join(REPORTS_DIR, f"{prefix}{self.run_id}_{source_table}.csv")
+        frame.to_csv(path, index=False, encoding="utf-8-sig")
+        problems = frame[frame["status"] != "ok"]
+        logger.info("%s: wrote %d record(s) (%d failed/partial) to %s",
+                    source_table, len(frame), len(problems), path)
+        if not problems.empty:
+            failed_path = os.path.join(REPORTS_DIR, f"{prefix}{self.run_id}_{source_table}_failed.csv")
+            problems.to_csv(failed_path, index=False, encoding="utf-8-sig")
+            logger.warning("%s: %d failed/partial record(s) listed in %s", source_table, len(problems), failed_path)
+
+        if not self.use_db:
+            return
+        cur = self.conn.cursor()
+        try:
+            execute_values(
+                cur,
+                sql.SQL("INSERT INTO {} ({}) VALUES %s").format(
+                    sql.Identifier(SYNC_LOG_TABLE),
+                    sql.SQL(", ").join(sql.Identifier(c) for c in SYNC_LOG_COLUMNS),
+                ),
+                [tuple(to_sql_value(r[c]) for c in SYNC_LOG_COLUMNS) for r in full],
+                page_size=500,
+            )
+            self.conn.commit()
+            logger.info("%s: logged %d synced record(s) to %s (run_id=%s)",
+                        source_table, len(full), SYNC_LOG_TABLE, self.run_id)
+        except Exception as e:
+            self.conn.rollback()
+            logger.warning("Could not log synced records to %s (%s); the CSV still has them.", SYNC_LOG_TABLE, e)
+        finally:
+            cur.close()
+
+
+def _hotel_names_by_amadeus(cursor, codes):
+    codes = sorted({c for c in codes if c})
+    if not codes:
+        return {}
+    cursor.execute("SELECT unique_row_id, hotel_name FROM lexis_hotels WHERE unique_row_id = ANY(%s)", (codes,))
+    return {uid: name for uid, name in cursor.fetchall()}
+
+
+def _synced_rows(entries, raw_df, mapping, cursor, is_rooms):
+    """entries: [(action, idx, rds_id, status, error)] -> rows for SyncLog."""
+    def text(v):
+        v = to_sql_value(v)
+        return None if v is None or v == "" else str(v)
+
+    amadeus = {idx: text(raw_df.at[idx, mapping["amadeus_code"]]) for _, idx, _, _, _ in entries}
+    names = _hotel_names_by_amadeus(cursor, amadeus.values()) if is_rooms else {}
+    rows = []
+    for action, idx, rds_id, status, error in entries:
+        rows.append({
+            "action": action,
+            "status": status,
+            "error": error,
+            "rds_id": text(rds_id),
+            "airtable_record_id": text(raw_df.at[idx, "airtable_record_id"]),
+            "amadeus_code": amadeus[idx],
+            "hotel_name": names.get(amadeus[idx]) if is_rooms else text(col(raw_df, mapping["hotel_name"])[idx]),
+            "room_name": text(col(raw_df, mapping["room_name"])[idx]) if is_rooms else None,
+        })
+    return rows
+
+
+def _outcome_entries(planned, written, write_failed, image_errors):
+    """Combine write results and image errors into [(action, idx, rds_id, status, error)].
+    planned: {idx: (action, rds_id)} for every record the run meant to write."""
+    def image_error(idx):
+        return "; ".join(image_errors[idx]) if idx in image_errors else None
+
+    entries, seen = [], set()
+    for action, idx, rds_id in written:
+        seen.add(idx)
+        if idx in image_errors:
+            entries.append((action, idx, rds_id, "partial", f"image upload failed: {image_error(idx)}"))
+        else:
+            entries.append((action, idx, rds_id, "ok", None))
+    for (action, idx, rds_id), error in write_failed:
+        seen.add(idx)
+        img = image_error(idx)
+        entries.append((action, idx, rds_id, "failed",
+                        f"DB write failed: {error}" + (f" | image upload failed: {img}" if img else "")))
+    # Records never written because their images failed (hotels are held back;
+    # rooms whose photo refresh had nothing usable).
+    for idx in image_errors:
+        if idx not in seen and idx in planned:
+            action, rds_id = planned[idx]
+            entries.append((action, idx, rds_id, "failed", f"not written, image upload failed: {image_error(idx)}"))
+    return entries
 
 
 # --------------------------------------------------------------------------
@@ -1107,7 +1280,7 @@ def _process_image(s3_client, session, links, record_id, attachment, target_key,
 
 
 def resolve_images(jobs, s3_client, cdn_base, dry_run, progress_cb=None, links=None):
-    """Return ({stats}, {idx: (urls, had_failure)}).
+    """Return ({stats}, {idx: (urls, had_failure)}, {idx: [error messages]}).
 
     For each attachment, in order: reuse the URL already stored in the DB row; else
     reuse an object with a matching filename in the record's folders; else reuse an
@@ -1118,7 +1291,7 @@ def resolve_images(jobs, s3_client, cdn_base, dry_run, progress_cb=None, links=N
     stats = {"reused_db": 0, "reused_s3": 0, "uploaded": 0, "would_upload": 0, "failed": 0}
     by_name = by_size = by_hotel = 0
     slots_by_job = {}
-    failed_jobs = set()
+    failed_jobs = {}  # job idx -> [error messages]
     pending = []
 
     for job in jobs:
@@ -1170,7 +1343,8 @@ def resolve_images(jobs, s3_client, cdn_base, dry_run, progress_cb=None, links=N
         if any(objects is None for objects in job_listings):
             # Can't prove the image is absent, so don't risk uploading a duplicate.
             stats["failed"] += 1
-            failed_jobs.add(job.idx)
+            failed_jobs.setdefault(job.idx, []).append(
+                f"{filename}: could not list S3 folder to check for an existing copy")
             continue
         used = claimed.setdefault(job.idx, set())
 
@@ -1239,7 +1413,8 @@ def resolve_images(jobs, s3_client, cdn_base, dry_run, progress_cb=None, links=N
                         slots_by_job[idx][slot] = cdn_url(cdn_base, key)
                 except Exception as e:
                     stats["failed"] += 1
-                    failed_jobs.update(idx for idx, _ in targets)
+                    for idx, _ in targets:
+                        failed_jobs.setdefault(idx, []).append(f"{futures[future].rsplit('/', 1)[-1]}: {e}")
                     logger.warning("Image processing failed for %s: %s", futures[future], e)
                 if progress_cb and (done % 50 == 0 or done == total):
                     progress_cb(stage="uploading_images", images_done=done, images_total=total,
@@ -1249,7 +1424,7 @@ def resolve_images(jobs, s3_client, cdn_base, dry_run, progress_cb=None, links=N
         idx: (_unique(u for u in slots if u), idx in failed_jobs)
         for idx, slots in slots_by_job.items()
     }
-    return stats, results
+    return stats, results, failed_jobs
 
 
 # --------------------------------------------------------------------------
@@ -1264,51 +1439,52 @@ def _execute_chunk(cursor, query, params_list, values_mode):
 
 
 def write_batches(conn, cursor, query, rows, values_mode, dry_run):
-    """rows: [(label, params)]. Commits in chunks; a failing chunk is retried row by
-    row so one bad record doesn't block the rest. Returns (ok, failed)."""
+    """rows: [(label, params, tag)]. Commits in chunks; a failing chunk is retried row
+    by row so one bad record doesn't block the rest.
+    Returns (written tags, [(tag, error message)] for rows that failed)."""
     if not rows:
-        return 0, 0
+        return [], []
     if dry_run:
-        return len(rows), 0
-    ok = failed = 0
+        return [tag for _, _, tag in rows], []
+    written, failed = [], []
     for start in range(0, len(rows), DB_WRITE_CHUNK):
         chunk = rows[start:start + DB_WRITE_CHUNK]
         try:
-            _execute_chunk(cursor, query, [p for _, p in chunk], values_mode)
+            _execute_chunk(cursor, query, [p for _, p, _ in chunk], values_mode)
             conn.commit()
-            ok += len(chunk)
+            written.extend(tag for _, _, tag in chunk)
         except Exception as e:
             conn.rollback()
             logger.warning("Batch write failed (%s); retrying %d rows individually.", e, len(chunk))
-            for label, params in chunk:
+            for label, params, tag in chunk:
                 try:
                     _execute_chunk(cursor, query, [params], values_mode)
                     conn.commit()
-                    ok += 1
+                    written.append(tag)
                 except Exception as row_error:
                     conn.rollback()
-                    failed += 1
+                    failed.append((tag, " ".join(str(row_error).split())))
                     logger.warning("Skipping %s: %s", label, row_error)
-    return ok, failed
+    return written, failed
 
 
 def _update_rows(conn, cursor, rds_table, where_col, rows, dry_run):
-    """rows: [(label, {col: value}, where_value)], grouped by column set."""
+    """rows: [(label, {col: value}, where_value, tag)], grouped by column set."""
     groups = {}
-    for label, values, where_value in rows:
+    for label, values, where_value, tag in rows:
         cols = tuple(values.keys())
-        groups.setdefault(cols, []).append((label, tuple(values[c] for c in cols) + (where_value,)))
-    ok = failed = 0
+        groups.setdefault(cols, []).append((label, tuple(values[c] for c in cols) + (where_value,), tag))
+    written, failed = [], []
     for cols, group_rows in groups.items():
         query = sql.SQL("UPDATE {} SET {} WHERE {} = %s").format(
             sql.Identifier(rds_table),
             sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in cols),
             sql.Identifier(where_col),
         )
-        o, f = write_batches(conn, cursor, query, group_rows, values_mode=False, dry_run=dry_run)
-        ok += o
-        failed += f
-    return ok, failed
+        w, f = write_batches(conn, cursor, query, group_rows, values_mode=False, dry_run=dry_run)
+        written.extend(w)
+        failed.extend(f)
+    return written, failed
 
 
 def _insert_query(rds_table, columns, on_conflict=None):
@@ -1326,6 +1502,8 @@ def _room_label(row):
 
 
 def write_rooms(conn, cursor, df, plan, image_results, dry_run):
+    """Returns (written, failed): [(action, df index, lexis_rooms id or None)] and
+    [((action, idx, id), error)]."""
     columns = list(df.columns)
     insert_rows = []
     for idx in plan.inserts:
@@ -1334,7 +1512,7 @@ def write_rooms(conn, cursor, df, plan, image_results, dry_run):
         row = df.loc[idx]
         urls, _ = image_results.get(idx, ([], False))
         values = [Json(urls) if c == "photos" else to_sql_value(row[c]) for c in columns]
-        insert_rows.append((_room_label(row), tuple(values)))
+        insert_rows.append((_room_label(row), tuple(values), ("insert", idx, None)))
     inserted, insert_failed = write_batches(
         conn, cursor, _insert_query("lexis_rooms", columns), insert_rows, values_mode=True, dry_run=dry_run,
     )
@@ -1357,12 +1535,14 @@ def write_rooms(conn, cursor, df, plan, image_results, dry_run):
                 values["photos"] = Json(urls)
                 values["image_uploads_captions"] = to_sql_value(row["image_uploads_captions"])
             if values:
-                update_rows.append((_room_label(row), values, existing["id"]))
+                update_rows.append((_room_label(row), values, existing["id"], (kind, idx, existing["id"])))
     updated, update_failed = _update_rows(conn, cursor, "lexis_rooms", "id", update_rows, dry_run)
-    return inserted, updated, insert_failed + update_failed
+    return inserted + updated, insert_failed + update_failed
 
 
 def write_hotels(conn, cursor, df, plan, rds_table, dry_run):
+    """Returns (written, failed): [(action, df index, unique_row_id)] and
+    [((action, idx, unique_row_id), error)]."""
     df = df.copy()
     for c, max_len in get_column_length_limits(cursor, rds_table).items():
         if c in df.columns and max_len:
@@ -1373,7 +1553,8 @@ def write_hotels(conn, cursor, df, plan, rds_table, dry_run):
     for idx in plan.inserts:
         if idx in df.index:
             row = df.loc[idx]
-            insert_rows.append((f"hotel {row['unique_row_id']}", tuple(to_sql_value(row[c]) for c in columns)))
+            insert_rows.append((f"hotel {row['unique_row_id']}", tuple(to_sql_value(row[c]) for c in columns),
+                                ("insert", idx, row["unique_row_id"])))
     inserted, insert_failed = write_batches(
         conn, cursor, _insert_query(rds_table, columns, on_conflict="unique_row_id"),
         insert_rows, values_mode=True, dry_run=dry_run,
@@ -1384,9 +1565,10 @@ def write_hotels(conn, cursor, df, plan, rds_table, dry_run):
         if idx in df.index:
             row = df.loc[idx]
             values = {c: to_sql_value(row[c]) for c in columns if c != "unique_row_id"}
-            update_rows.append((f"hotel {existing['uid']}", values, existing["uid"]))
+            update_rows.append((f"hotel {existing['uid']}", values, existing["uid"],
+                                ("update", idx, existing["uid"])))
     updated, update_failed = _update_rows(conn, cursor, rds_table, "unique_row_id", update_rows, dry_run)
-    return inserted, updated, insert_failed + update_failed
+    return inserted + updated, insert_failed + update_failed
 
 
 # --------------------------------------------------------------------------
@@ -1431,7 +1613,7 @@ def _load_existing_photos(cursor, plan):
     return out
 
 
-def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progress_cb=None):
+def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progress_cb=None, sync_log=None):
     cfg = TABLES[table_name]
     api_key = config_dict["airtable_api_key"]
     base_id = config_dict["airtable_base_id"]
@@ -1508,7 +1690,7 @@ def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progre
         jobs = _build_image_jobs(raw_df, plan, cfg, mapping, image_field, existing_photos)
         report(stage="checking_images")
         links = AttachmentLinks(api_key, base_id, cfg["airtable_table_id"], image_field)
-        image_stats, image_results = resolve_images(
+        image_stats, image_results, image_errors = resolve_images(
             jobs, s3_client, cdn_base, dry_run,
             progress_cb=lambda **kw: report(**kw), links=links,
         )
@@ -1519,6 +1701,11 @@ def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progre
         )
 
         report(stage="transforming")
+        # What each record was meant to become, so failures can be reported later.
+        id_key = "id" if cfg.get("is_lexis_rooms") else "uid"
+        planned = {i: ("insert", None) for i in plan.inserts}
+        planned.update({i: ("update", r[id_key]) for i, r in plan.updates})
+        planned.update({i: ("photos", r[id_key]) for i, r in plan.photo_repairs})
         write_idx = plan.inserts + [i for i, _ in plan.updates] + [i for i, _ in plan.photo_repairs]
         subset = raw_df.loc[write_idx]
         if cfg.get("is_lexis_hotels"):
@@ -1537,31 +1724,50 @@ def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progre
 
         report(stage="writing")
         if df.empty:
-            inserted = updated = write_failed = 0
+            written, write_failed = [], []
         elif cfg.get("is_lexis_rooms"):
-            inserted, updated, write_failed = write_rooms(conn, cursor, df, plan, image_results, dry_run)
+            written, write_failed = write_rooms(conn, cursor, df, plan, image_results, dry_run)
         else:
-            inserted, updated, write_failed = write_hotels(conn, cursor, df, plan, cfg["rds_table"], dry_run)
+            written, write_failed = write_hotels(conn, cursor, df, plan, cfg["rds_table"], dry_run)
+        inserted = sum(1 for action, _, _ in written if action == "insert")
+        updated = len(written) - inserted
 
-        failures = image_stats["failed"] + write_failed
+        entries = _outcome_entries(planned, written, write_failed, image_errors)
+        if sync_log and entries:
+            try:
+                sync_log.record(table_name, cfg["rds_table"],
+                                _synced_rows(entries, raw_df, mapping, cursor, bool(cfg.get("is_lexis_rooms"))))
+            except Exception as e:
+                logger.warning("%s: could not save the synced-records report: %s", table_name, e)
+
+        failures = image_stats["failed"] + len(write_failed)
         max_modified = raw_df[lm_field].max()
+        advance = pd.notna(max_modified)
         if dry_run:
-            pass
+            advance = False
+        elif failures and options.advance_watermark_on_failure:
+            logger.warning(
+                "%s: %d failure(s), but advancing the sync watermark anyway (forced). Failed records "
+                "won't be retried until they are edited in Airtable or a full resync is run.",
+                table_name, failures,
+            )
         elif failures:
+            advance = False
             logger.warning(
                 "%s: %d failure(s); not advancing the sync watermark so they are retried next run.",
                 table_name, failures,
             )
-        elif pd.notna(max_modified):
+        if advance:
             new_mark = _to_utc(max_modified)
             if since is not None and new_mark < since:
                 new_mark = since
             watermarks.set(table_name, new_mark)
+            logger.info("%s: sync watermark set to %s", table_name, new_mark.isoformat())
 
         logger.info("%s%s: inserted %d | updated %d | write failures %d",
-                    prefix, table_name, inserted, updated, write_failed)
+                    prefix, table_name, inserted, updated, len(write_failed))
         report(stage="done", fetched=len(records), inserted=inserted, updated=updated,
-               upserted=inserted + updated, write_failed=write_failed,
+               upserted=inserted + updated, write_failed=len(write_failed),
                images_uploaded=image_stats["uploaded"],
                images_reused=image_stats["reused_db"] + image_stats["reused_s3"],
                images_would_upload=image_stats["would_upload"], images_failed=image_stats["failed"])
@@ -1570,9 +1776,12 @@ def sync_table(table_name, config_dict, uid_lookups, watermarks, options, progre
         conn.close()
 
 
-def run_full_sync(progress_cb=None, tables=None, dry_run=False, full_resync=False):
+def run_full_sync(progress_cb=None, tables=None, dry_run=False, full_resync=False,
+                  advance_watermark_on_failure=False):
     config_dict = config_store.load_config()
-    options = SyncOptions(dry_run=dry_run, full_resync=full_resync)
+    run_id = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%SZ")
+    options = SyncOptions(dry_run=dry_run, full_resync=full_resync,
+                          advance_watermark_on_failure=advance_watermark_on_failure, run_id=run_id)
     uid_lookups = UidLookups()
     table_names = [t for t in (tables or list(TABLES.keys())) if t in TABLES]
 
@@ -1592,9 +1801,12 @@ def run_full_sync(progress_cb=None, tables=None, dry_run=False, full_resync=Fals
                         progress_cb(table_name, stage="error", error=message)
                 return
         watermarks = Watermarks(control, dry_run=dry_run)
+        sync_log = SyncLog(control, run_id, dry_run=dry_run)
+        logger.info("Run id %s", run_id)
         for table_name in table_names:
             try:
-                sync_table(table_name, config_dict, uid_lookups, watermarks, options, progress_cb=progress_cb)
+                sync_table(table_name, config_dict, uid_lookups, watermarks, options,
+                           progress_cb=progress_cb, sync_log=sync_log)
             except Exception as e:
                 logger.exception("Failed to sync table %s", table_name)
                 if progress_cb:

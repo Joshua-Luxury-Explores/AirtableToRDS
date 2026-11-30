@@ -4,6 +4,7 @@ __pycache__/
 
 config.json
 sync_state.json
+sync_reports/
 
 app_out.log
 app_err.log

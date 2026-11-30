@@ -254,6 +254,7 @@ async function startMigration(tables) {
     const body = {
       dry_run: document.getElementById("dryRunCheck").checked,
       full_resync: document.getElementById("fullResyncCheck").checked,
+      advance_on_failure: document.getElementById("advanceOnFailureCheck").checked,
     };
     if (tables) body.tables = tables;
     await api("/api/migration/start", { method: "POST", body: JSON.stringify(body) });

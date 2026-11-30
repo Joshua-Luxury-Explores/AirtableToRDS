@@ -52,6 +52,7 @@
     <div class="row">
       <label><input id="dryRunCheck" type="checkbox" checked> Dry run (report only: no DB writes, no S3 uploads)</label>
       <label><input id="fullResyncCheck" type="checkbox"> Full resync (ignore last sync time, compare every record)</label>
+      <label><input id="advanceOnFailureCheck" type="checkbox"> Save last sync time even if some records fail (failed ones won't be retried automatically)</label>
     </div>
 
     <div class="progress-grid" id="progressGrid"></div>
